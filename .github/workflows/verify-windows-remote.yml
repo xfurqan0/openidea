@@ -1,0 +1,81 @@
+name: Windows remote host verification
+on:
+  push:
+    branches: [verify/windows-remote-host]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { components: "clippy, rustfmt" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { save-if: "false" }
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with: { tool: nextest }
+      - run: git config --global core.autocrlf false
+      - run: mkdir -p dist
+        shell: bash
+      - name: Server tests
+        run: cargo nextest run --no-fail-fast -p ide-host --lib --bins --test integration -E "test(daemon) or test(windows_host) or test(upgrade) or test(phones)"
+      - name: OpenSSH server
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Get-Service sshd -ErrorAction SilentlyContinue)) { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }
+          $key = "$env:RUNNER_TEMP\id_test"
+          ssh-keygen -q -t ed25519 -N '""' -f $key
+          $dir = "$env:ProgramData\ssh"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "$key.pub" "$dir\test_keys"
+          icacls "$dir\test_keys" /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' | Out-Null
+          @('AuthorizedKeysFile __PROGRAMDATA__/ssh/test_keys', 'StrictModes no', 'PubkeyAuthentication yes', 'Subsystem sftp sftp-server.exe') | Set-Content "$dir\sshd_config"
+          $password = [guid]::NewGuid().ToString() + 'aA1!'
+          net user ideuser $password /add | Out-Null
+          Restart-Service sshd
+          Get-Service sshd
+          (Get-Item (Get-CimInstance Win32_Service -Filter "Name='sshd'").PathName.Trim('"')).VersionInfo.ProductVersion
+          "OPENIDEA_TEST_SSH_KEY=$key" >> $env:GITHUB_ENV
+      - name: Real sshd, administrator, cmd
+        if: always()
+        run: $env:OPENIDEA_TEST_SSH_USER = $env:USERNAME; cargo nextest run -p ide-host --test integration --run-ignored only --no-capture -E "test(a_backend_outlives_its_real_ssh_connection)"
+      - name: Real sshd, standard user, cmd
+        if: always()
+        run: $env:OPENIDEA_TEST_SSH_USER = 'ideuser'; cargo nextest run -p ide-host --test integration --run-ignored only --no-capture -E "test(a_backend_outlives_its_real_ssh_connection)"
+      - name: Real sshd, both users, PowerShell
+        if: always()
+        run: |
+          New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
+          $failed = 0
+          foreach ($user in $env:USERNAME, 'ideuser') {
+            $env:OPENIDEA_TEST_SSH_USER = $user
+            cargo nextest run -p ide-host --test integration --run-ignored only --no-capture -E "test(a_backend_outlives_its_real_ssh_connection)"
+            if ($LASTEXITCODE) { $failed = 1 }
+          }
+          exit $failed
+      - name: Real sshd, both users, Git Bash
+        if: always()
+        run: |
+          New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value 'C:\Program Files\Git\bin\bash.exe' -PropertyType String -Force | Out-Null
+          $failed = 0
+          foreach ($user in $env:USERNAME, 'ideuser') {
+            $env:OPENIDEA_TEST_SSH_USER = $user
+            cargo nextest run -p ide-host --test integration --run-ignored only --no-capture -E "test(a_backend_outlives_its_real_ssh_connection)"
+            if ($LASTEXITCODE) { $failed = 1 }
+          }
+          exit $failed
+      - name: Backend logs
+        if: always()
+        shell: bash
+        run: tail -n 60 /c/Users/{runneradmin,ideuser}/.openidea/logs/*.log || true
+      - name: Desktop and SSH tests
+        if: always()
+        run: cargo nextest run --no-fail-fast -p openidea -p ide-ssh -p ide-tools --lib -E "package(ide-ssh) or package(ide-tools) or test(remote_)"
